@@ -175,6 +175,13 @@ class AggregatedFrameSequencer:
                 :meth:`register_skipped`/:meth:`finalize`). Fixed for the life of
                 the sequencer — a TTS service's aggregation mode never changes at
                 runtime.
+
+                Requires the owning TTS service to reuse one context ID for the whole
+                turn (``reuse_context_id_within_turn=True``, the default): a promoted
+                sentence built from several tokens is registered under a single
+                context ID, and word-timestamp events for all of its tokens must
+                arrive tagged with that same ID. A per-token context ID would leave
+                every token but the last unmatched, and its words dropped as stale.
         """
         self._name = name
         self._streaming = streaming
@@ -281,7 +288,11 @@ class AggregatedFrameSequencer:
             transport_destination: Transport routing value to attach at flush time.
 
         Returns:
-            Frames to push downstream (empty when blocked by a preceding spoken slot).
+            Frames to push downstream: any sentence promoted by the initial
+            :meth:`finalize` (streaming mode), followed by this skipped frame once it
+            is unblocked. The skipped frame itself is absent while a preceding spoken
+            slot is still incomplete — the promoted-sentence frame can still be
+            returned in that case, so the list is not necessarily empty when blocked.
         """
         frames = await self.finalize()
         frame.context_id = context_id

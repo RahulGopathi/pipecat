@@ -299,9 +299,11 @@ class TTSService(AIService):
         # until all preceding spoken slots are complete, then flushed downstream so
         # their append_to_context=True arrives at the assistant aggregator in the
         # correct order relative to the TTSTextFrames from spoken sentences.
-        # Tracks all AggregatedTextFrame slots (spoken and skipped) in order.
-        # Skipped frames are held until preceding spoken slots complete, ensuring
-        # append_to_context=True reaches the assistant aggregator in the right order.
+        #
+        # In streaming (TOKEN) mode the sequencer regroups tokens back into
+        # sentences, which relies on the whole turn sharing one context ID; this is
+        # only sound with reuse_context_id_within_turn=True (see the sequencer's
+        # `streaming` docstring).
         self._aggregated_frame_sequencer = AggregatedFrameSequencer(
             name=str(self), streaming=self._is_streaming_tokens
         )
@@ -728,8 +730,9 @@ class TTSService(AIService):
             # Force-promote any sentence still pending in the sequencer (streaming
             # mode only; a no-op otherwise) — handles a response that ends with no
             # terminal punctuation.
-            for f in await self._aggregated_frame_sequencer.finalize():
-                await self.push_frame(f)
+            await self._push_sequencer_frames(
+                await self._aggregated_frame_sequencer.finalize(), self._turn_context_id
+            )
 
             # We pause processing incoming frames if the LLM response included
             # text (it might be that it's only a function calling response). We
@@ -985,15 +988,37 @@ class TTSService(AIService):
                 includes_inter_frame_spaces,
             )
 
+    async def _push_sequencer_frames(self, frames: list[Frame], context_id: str | None):
+        """Emit frames returned by the aggregated-frame sequencer in audio order.
+
+        In streaming (TOKEN) mode these frames — a promoted sentence anchor and any
+        replayed word/progress frames — describe an audio context whose audio and
+        word frames are emitted by the dedicated audio-context task. Routing them
+        through that context's queue keeps a single consumer emitting everything in
+        order; pushing directly here would let them race the audio-context task.
+        When the context is gone (or the sequencer is non-streaming), push directly.
+
+        Args:
+            frames: Frames returned by register_spoken/register_skipped/finalize.
+            context_id: The context these frames belong to.
+        """
+        for f in frames:
+            if self._is_streaming_tokens and self.audio_context_available(context_id):
+                await self.append_to_audio_context(context_id, f)
+            else:
+                await self.push_frame(f)
+
     async def _push_frame_respecting_previous_aggregated_frame(
         self, frame: AggregatedTextFrame, context_id: str
     ):
         # Enqueue the skipped frame; returns it immediately if no spoken slot
         # precedes it, or holds it until the sequencer can flush it in order.
-        for f in await self._aggregated_frame_sequencer.register_skipped(
-            frame, context_id, self._transport_destination
-        ):
-            await self.push_frame(f)
+        await self._push_sequencer_frames(
+            await self._aggregated_frame_sequencer.register_skipped(
+                frame, context_id, self._transport_destination
+            ),
+            context_id,
+        )
 
     async def _push_tts_frames(
         self,
@@ -1116,14 +1141,16 @@ class TTSService(AIService):
         # streaming tokens, the sequencer accumulates this call's text into a
         # pending sentence internally and only registers a real slot once a
         # sentence boundary is detected.
-        for f in await self._aggregated_frame_sequencer.register_spoken(
-            src_frame,
+        await self._push_sequencer_frames(
+            await self._aggregated_frame_sequencer.register_spoken(
+                src_frame,
+                context_id,
+                prepared_text,
+                append_to_context=self._tts_contexts[context_id].append_to_context,
+                build_tracker=not self._push_text_frames,
+            ),
             context_id,
-            prepared_text,
-            append_to_context=self._tts_contexts[context_id].append_to_context,
-            build_tracker=not self._push_text_frames,
-        ):
-            await self.push_frame(f)
+        )
 
         await self.tts_process_generator(context_id, self.run_tts(prepared_text, context_id))
 
