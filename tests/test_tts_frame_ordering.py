@@ -1786,5 +1786,63 @@ async def test_token_mode_progress_and_context_across_whole_sentence():
     )
 
 
+@pytest.mark.asyncio
+async def test_token_mode_coarse_chunk_straddling_sentence_boundary():
+    """A coarse TOKEN-mode chunk spanning a sentence boundary is grouped correctly.
+
+    Token streams are not always one word per frame: an upstream can deliver a
+    chunk that carries the tail of one sentence and the head of the next (here
+    "Hey" then " there! I'm here."). The sequencer must slice the boundary inside
+    that chunk so the first sentence anchor is the whole "Hey there!" — not a bare
+    "Hey" with " there!" wrongly folded into the next sentence.
+    """
+    tts = _MockTokenStreamingWSTTSService(
+        word_times_per_call=[
+            [("Hey", 0.0)],
+            [("there!", 0.2), ("I'm", 0.4), ("here.", 0.6)],
+        ],
+        text_aggregation_mode=TextAggregationMode.TOKEN,
+    )
+    frames_to_send = [
+        LLMFullResponseStartFrame(),
+        TextFrame(text="Hey"),
+        TextFrame(text=" there! I'm here."),
+        LLMFullResponseEndFrame(),
+    ]
+    frames_received = await run_test(tts, frames_to_send=frames_to_send)
+    down = frames_received[0]
+
+    # --- Two sentence anchors, sliced at the boundary inside the coarse chunk ---
+    sentence_frames = [
+        f
+        for f in down
+        if type(f) is AggregatedTextFrame and f.aggregated_by == AggregationType.SENTENCE
+    ]
+    assert [f.text for f in sentence_frames] == ["Hey there!", " I'm here."], (
+        f"Boundary must be sliced inside the chunk; got {[f.text for f in sentence_frames]}"
+    )
+    assert all(f.will_be_spoken for f in sentence_frames)
+
+    # --- Progress for the first sentence grows across its whole span ---
+    first_id = sentence_frames[0].id
+    first_progress = [
+        f for f in down if isinstance(f, AggregatedTextProgressFrame) and f.segment_id == first_id
+    ]
+    assert [f.accumulated_text for f in first_progress] == ["Hey", "Hey there!"], (
+        f"Progress must accumulate across 'Hey there!'; got "
+        f"{[f.accumulated_text for f in first_progress]}"
+    )
+
+    # --- Assistant context keeps spaces across the whole response ---
+    context_frames = [f for f in down if isinstance(f, TTSTextFrame) and f.append_to_context]
+    parts = [
+        TextPartForConcatenation(f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces)
+        for f in context_frames
+    ]
+    assert concatenate_aggregated_text(parts) == "Hey there! I'm here.", (
+        f"Assistant context must keep spaces; got {concatenate_aggregated_text(parts)!r}"
+    )
+
+
 if __name__ == "__main__":
     unittest.main()

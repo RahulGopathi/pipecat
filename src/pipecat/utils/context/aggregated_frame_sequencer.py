@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
     TTSTextFrame,
 )
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
+from pipecat.utils.string import match_endofsentence
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 
 
@@ -47,15 +48,23 @@ class _ParallelSentenceAggregator:
     completion is driven by the **TTS text** and completes all three together.
 
     Boundary timing: a sentence-ending boundary is only *confirmed* by lookahead —
-    the first non-whitespace character of the *next* sentence, which arrives as
-    the next token. So the token that makes the underlying
-    :class:`SimpleTextAggregator` yield "Hi there!" is " I'm" (the next sentence's
-    first token). This aggregator therefore emits the text accumulated **before**
-    that triggering token and lets the triggering token begin the next sentence's
-    buffer. Because LLMs emit punctuation as its own token and the following word
-    as the next token, this slices cleanly at token boundaries and never inside a
-    token, so the three channels stay aligned even when a transform makes them
-    differ in length.
+    the first non-whitespace character of the *next* sentence. So the underlying
+    :class:`SimpleTextAggregator` only yields "Hi there!" once the following
+    non-whitespace character has arrived.
+
+    Splitting granularity: token streams are not guaranteed to be one word or one
+    punctuation mark per token — an upstream can deliver a coarse chunk that carries
+    the tail of one sentence *and* the head of the next (e.g. "Hey" then
+    " there! I'm ..."). Two cases:
+
+    - When every token accumulated for the pending sentence has identical text in
+      all three channels (the common case — no TTS transform/tag rewriting is
+      active), a boundary is sliced *inside* the triggering token at its confirmed
+      offset, so " there!" stays with "Hey" and only " I'm ..." carries over.
+    - When a transform has made the channels differ in length, the channels can no
+      longer be split at a shared character offset, so the boundary is cut at the
+      token boundary instead: the text accumulated *before* the triggering token is
+      emitted and the whole triggering token begins the next sentence's buffer.
     """
 
     def __init__(self):
@@ -71,11 +80,15 @@ class _ParallelSentenceAggregator:
         self._tts = ""
         self._llm = ""
         self._user = ""
+        # Whether every token accumulated for the pending sentence has identical
+        # text across the three channels. While True the tts buffer mirrors the
+        # inner aggregator's buffer, so a boundary can be sliced inside a token.
+        self._aligned = True
 
     async def aggregate(
         self, tts_text: str, llm_text: str, user_facing_text: str
     ) -> AsyncIterator[_ParallelAggregation]:
-        """Feed one token (all three channels) and yield any completed sentence.
+        """Feed one token (all three channels) and yield any completed sentences.
 
         Args:
             tts_text: The token as sent to the TTS service.
@@ -83,22 +96,51 @@ class _ParallelSentenceAggregator:
             user_facing_text: The token as shown to the user.
 
         Yields:
-            A :class:`_ParallelAggregation` for each sentence completed by this
-            token (at most one). The yielded sentence is the text accumulated
-            *before* this token; this token starts the next sentence's buffer.
+            A :class:`_ParallelAggregation` for each sentence this token confirms.
+            Usually zero or one, but a coarse chunk carrying several sentence
+            endings can confirm more than one at once.
         """
-        boundary = False
-        async for _ in self._aggregator.aggregate(tts_text):
-            boundary = True
+        token_identical = tts_text == llm_text == user_facing_text
 
-        if boundary and self._tts:
+        # The inner SENTENCE aggregator is the source of truth for *when* and *how
+        # many* boundaries are confirmed (it applies the lookahead rule char by
+        # char on the TTS text).
+        boundary_count = 0
+        async for _ in self._aggregator.aggregate(tts_text):
+            boundary_count += 1
+
+        if boundary_count and self._aligned and token_identical:
+            # Channels are identical for the whole pending sentence, so the tts
+            # buffer mirrors the inner aggregator's buffer and we can slice inside
+            # this token at each confirmed boundary, keeping the channels aligned.
+            combined = self._tts + tts_text
+            idx = 0
+            for _ in range(boundary_count):
+                boundary = match_endofsentence(combined[idx:])
+                if boundary <= 0:
+                    break
+                sentence = combined[idx : idx + boundary]
+                yield _ParallelAggregation(sentence, sentence, sentence)
+                idx += boundary
+            # The remainder came from identical channels, so the next pending
+            # sentence starts aligned and its buffer still mirrors the inner one.
+            self._tts = self._llm = self._user = combined[idx:]
+            self._aligned = True
+            return
+
+        # A transform has diverged the channels (or nothing is buffered before this
+        # token): we can only cut at the token boundary. Emit whatever was buffered
+        # before this token and let this token begin the next sentence's buffer.
+        if boundary_count and (self._tts or self._llm or self._user):
             yield _ParallelAggregation(self._tts, self._llm, self._user)
             self._tts = self._llm = self._user = ""
+            self._aligned = True
 
         # Plain concatenation: LLM tokens already carry their own spacing.
         self._tts += tts_text
         self._llm += llm_text
         self._user += user_facing_text
+        self._aligned = self._aligned and token_identical
 
     async def flush(self) -> _ParallelAggregation | None:
         """Emit any trailing partial sentence at end of turn.

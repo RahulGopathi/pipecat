@@ -1505,6 +1505,59 @@ class TestParallelSentenceAggregator(unittest.IsolatedAsyncioTestCase):
                 out.append((s.tts_text, s.llm_text, s.user_facing_text))
         self.assertEqual(out, [("five dollars.", "$5.", "$5.")])
 
+    async def test_coarse_chunk_straddling_boundary_splits_inside_token(self):
+        # A coarse chunk carries the tail of one sentence and the head of the
+        # next ("Hey" then " there! I'm ..."). The boundary must be sliced
+        # inside the chunk so "Hey there!" is emitted whole — not split into a
+        # bare "Hey" with " there!" wrongly carried into the next sentence.
+        agg = _ParallelSentenceAggregator()
+        out = await _agg_feed(agg, "Hey", " there! I'm your friendly assistant, here to")
+        self.assertEqual([e[0] for e in out], ["Hey there!"])
+        # The remainder (post-boundary head of the chunk) stays buffered.
+        f = await agg.flush()
+        self.assertIsNotNone(f)
+        self.assertEqual(f.tts_text, " I'm your friendly assistant, here to")
+
+    async def test_single_chunk_with_two_boundaries_splits_both(self):
+        # One chunk containing two full sentence endings plus the lookahead of a
+        # third confirms both completed sentences at once, sliced cleanly.
+        agg = _ParallelSentenceAggregator()
+        out = await _agg_feed(agg, "One. Two. Three")
+        self.assertEqual([e[0] for e in out], ["One.", " Two."])
+        f = await agg.flush()
+        self.assertIsNotNone(f)
+        self.assertEqual(f.tts_text, " Three")
+
+    async def test_straddling_split_keeps_all_three_channels_equal(self):
+        # On the identical-channel path the sliced sentence is reported the same
+        # in every channel, so downstream user/llm/tts stay in agreement.
+        agg = _ParallelSentenceAggregator()
+        out = []
+        async for s in agg.aggregate("Hi", "Hi", "Hi"):
+            out.append(s)
+        async for s in agg.aggregate(" there! Next", " there! Next", " there! Next"):
+            out.append(s)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(
+            (out[0].tts_text, out[0].llm_text, out[0].user_facing_text),
+            ("Hi there!", "Hi there!", "Hi there!"),
+        )
+
+    async def test_divergent_channel_straddle_falls_back_to_token_boundary(self):
+        # When a transform has diverged the channels, a straddling chunk cannot be
+        # split at a shared offset, so emission falls back to the token boundary:
+        # the text accumulated before the chunk is emitted whole.
+        agg = _ParallelSentenceAggregator()
+        out = []
+        triples = [
+            ("five dollars", "$5", "$5"),
+            (" spent! More", " spent! More", " spent! More"),
+        ]
+        for tts, llm, user in triples:
+            async for s in agg.aggregate(tts, llm, user):
+                out.append((s.tts_text, s.llm_text, s.user_facing_text))
+        self.assertEqual(out, [("five dollars", "$5", "$5")])
+
 
 if __name__ == "__main__":
     unittest.main()
